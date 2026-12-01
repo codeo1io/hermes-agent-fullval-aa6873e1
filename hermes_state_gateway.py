@@ -992,14 +992,17 @@ class SessionGatewayMixin:
             " profile = excluded.profile, host = excluded.host",
             (str(backend_id), int(pid), float(started_at), ts, str(profile), str(host)))
 
-    def clear_backend_heartbeat(self, backend_id: str) -> bool:
+    def clear_backend_heartbeat(self, backend_id: str, *, patience_s: Optional[float] = None) -> bool:
         """Remove this backend's heartbeat row (``atexit`` / signal-initiated clear); True if
         removed. A crashed backend's row is reclaimed by the heartbeat refresher's reclaim pass
-        (dead-owner fence + TTL), never by this method."""
+        (dead-owner fence + TTL), never by this method. Exit paths pass a sub-second
+        ``patience_s``: a leftover row ages out via the reclaim fence, so blocking shutdown on
+        a contended store buys nothing (rm-092)."""
         if not backend_id:
             return False
         return self._write_rowcount(
-            "DELETE FROM gateway_heartbeats WHERE backend_id = ?", (str(backend_id),)) > 0
+            "DELETE FROM gateway_heartbeats WHERE backend_id = ?", (str(backend_id),),
+            patience_s=patience_s) > 0
 
     def drop_backend_heartbeats(self, observed: dict[str, float]) -> list[str]:
         """Race-guarded bulk delete for the heartbeat refresher's reclaim pass: remove rows by

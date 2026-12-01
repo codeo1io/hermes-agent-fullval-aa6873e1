@@ -15,7 +15,7 @@ import time
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from hermes_state_pidns import holder_namespace_token
 
@@ -44,7 +44,7 @@ _REFRESH_EXPIRY_MARGIN_S = 2.0
 # same-process expired row is retired within one tick instead of the backstop. Weakrefs keep the
 # registry from pinning leases whose turn loop died without unwinding: a collected lease is an
 # orphan by the next check. Cross-process holders keep the pid-liveness/backstop rules.
-_LIVE_TURN_LEASES: Dict[str, "weakref.ReferenceType"] = {}
+_LIVE_TURN_LEASES: dict[str, "weakref.ReferenceType"] = {}
 _LIVE_TURN_LEASES_LOCK = threading.Lock()
 _HOLDER_PID_RE = re.compile(r"^pid=(\d+)")
 
@@ -69,7 +69,16 @@ def turn_lease_holder_is_orphaned(holder: str) -> bool:
     thread, or a lease whose refresher was deliberately stopped). Holders naming another pid
     (or unparseable) are never judged here — their rows follow the store's own pid-death and
     backstop rules. Registration and the pid fence together bound a same-process incident to
-    one maintenance tick (~60s), inside the verifier's ~3–5 min cadence."""
+    one maintenance tick (~60s), inside the verifier's ~3–5 min cadence.
+
+    Lock-free on purpose: this predicate runs INSIDE the store's write transaction
+    (``sweep_expired_turn_leases`` → ``_retire_stale_turn_lease_rows_on_conn``), so taking
+    ``lease._lock`` here would order the write transaction behind ``_interrupt_turn``, which
+    holds that lock across ``agent.interrupt`` → the compression-commit fence wait that needs
+    the same write lock (writer-freeze cycle, rm-090). GIL-atomic flag reads instead: a stale
+    "live" defers the row one tick; a stale "orphan" still requires a row the TTL grace
+    window has already failed (the predicate is consulted only for expired rows), so it
+    cannot retire a lease whose renewal ever landed."""
     match = _HOLDER_PID_RE.match(holder or "")
     if match is None or int(match.group(1)) != os.getpid():
         return False
@@ -78,16 +87,16 @@ def turn_lease_holder_is_orphaned(holder: str) -> bool:
     lease = ref() if ref is not None else None
     if lease is None:
         return True  # unregistered or collected: nothing can renew this row
-    with lease._lock:
-        return lease.stop.is_set() or not lease.turn_active
+    return lease.stop.is_set() or not lease.turn_active
 
 
 class DurableTurnLease:
     """An admitted session turn lease plus the periodic timers that keep it alive and watch the turn.
 
     ``stop`` is shared by the refresher and the liveness watchdog; ``turn_active`` gates every
-    interrupt so a late refresher miss can never hard-interrupt the NEXT turn. Both are read and
-    written only under ``_lock``.
+    interrupt so a late refresher miss can never hard-interrupt the NEXT turn. Writes go under
+    ``_lock``; the sweep's orphan predicate reads both flags lock-free (GIL-atomic, see
+    ``turn_lease_holder_is_orphaned``).
     """
 
     def __init__(self, agent, db, session_id: str, holder: str, *, expires_at: Optional[float] = None) -> None:

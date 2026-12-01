@@ -153,3 +153,16 @@ def test_worker_start_failure_keeps_timer(monkeypatch):
         assert not handle.cancelled
     finally:
         handle.cancel(wait=1.0)
+
+
+def test_schedule_rejects_nonpositive_and_nonfinite_intervals():
+    """A zero/negative/NaN/inf interval would re-due immediately and spin one worker
+    thread per tick (write/scan hot loop, rm-092); it is a config error, not a mode."""
+    import pytest
+
+    sched = PeriodicScheduler()
+    for bad in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            sched.schedule(lambda: None, bad)
+    # No worker thread may have been started by the rejected schedules.
+    assert sched._thread is None

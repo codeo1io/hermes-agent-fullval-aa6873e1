@@ -20,6 +20,19 @@ from hermes_state_errors import SessionTurnLeaseLostError
 from hermes_state_pidns import LocalPidNamespace
 
 
+def _backdate_lease_row(path, session_key: str, holder: str, expires_at: float) -> None:
+    """Move a lease row into the expired-within-grace window deterministically — the sweep's
+    predicate zone — instead of sleeping out a short TTL."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "UPDATE session_turn_leases SET expires_at = ? WHERE conversation_id = ? AND holder = ?",
+            (expires_at, session_key, holder))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def test_turn_lease_serializes_separate_session_db_instances(tmp_path):
     """A second process-shaped DB handle waits for the current turn owner."""
     path = tmp_path / "state.db"
@@ -307,8 +320,9 @@ def test_sweep_retires_same_process_orphan_via_registry_predicate(tmp_path):
     db = SessionDB(tmp_path / "state.db")
     db.create_session("orphaned", source="test")
     live_pid_holder = f"pid={os.getpid()}{hermes_state_pidns.holder_namespace_token()}:turn=dead-thread"
-    assert db.try_acquire_session_turn_lease("orphaned", live_pid_holder, ttl_seconds=0.05)
-    time.sleep(0.15)
+    assert db.try_acquire_session_turn_lease("orphaned", live_pid_holder, ttl_seconds=300)
+    # Backdate the row into the expired-within-grace window instead of sleeping out the TTL.
+    _backdate_lease_row(tmp_path / "state.db", "orphaned", live_pid_holder, time.time() - 10.0)
 
     removed = db.sweep_expired_turn_leases(
         extra_dead_holder=lambda holder: holder == live_pid_holder)
@@ -324,8 +338,8 @@ def test_sweep_spares_live_registered_holder_within_grace(tmp_path):
     db = SessionDB(tmp_path / "state.db")
     db.create_session("alive", source="test")
     live_pid_holder = f"pid={os.getpid()}{hermes_state_pidns.holder_namespace_token()}:turn=still-running"
-    assert db.try_acquire_session_turn_lease("alive", live_pid_holder, ttl_seconds=0.05)
-    time.sleep(0.15)
+    assert db.try_acquire_session_turn_lease("alive", live_pid_holder, ttl_seconds=300)
+    _backdate_lease_row(tmp_path / "state.db", "alive", live_pid_holder, time.time() - 10.0)
 
     removed = db.sweep_expired_turn_leases(extra_dead_holder=lambda holder: False)
 
@@ -601,7 +615,9 @@ def test_turn_lease_revives_expired_row_still_owned_by_writer(tmp_path):
 
 def test_turn_lease_acquisition_sweeps_long_expired_rows_of_other_conversations(tmp_path):
     """A holder that died without releasing leaves its row behind; the next acquisition anywhere
-    removes rows expired past the grace, and keeps recent expiries their live owner may renew."""
+    removes rows expired past the grace (1h since the operational-verifier remediation — the old
+    24h bound let unattributable residue FAIL the contract for a day), and keeps recent expiries
+    their live owner may renew."""
     db = SessionDB(tmp_path / "state.db")
     for sid in ("abandoned", "recent", "within-grace", "fresh"):
         db.create_session(sid, source="test")
@@ -610,9 +626,9 @@ def test_turn_lease_acquisition_sweeps_long_expired_rows_of_other_conversations(
         raw.executemany(
             "INSERT INTO session_turn_leases (conversation_id, holder, acquired_at, expires_at) "
             "VALUES (?, ?, ?, ?)",
-            [("abandoned", "pid=1:turn=crashed", time.time() - 86400 - 120, time.time() - 86400 - 60),
+            [("abandoned", "pid=1:turn=crashed", time.time() - 3600 - 120, time.time() - 3600 - 60),
              ("recent", f"pid={os.getpid()}:turn=starved", time.time() - 60, time.time() - 10),
-             ("within-grace", "pid=1:turn=suspended", time.time() - 86400, time.time() - 86400 + 60)])
+             ("within-grace", "pid=1:turn=suspended", time.time() - 3600 + 120, time.time() - 3600 + 180)])
 
     assert db.try_acquire_session_turn_lease("fresh", f"pid={os.getpid()}:turn=next", ttl_seconds=5)
 

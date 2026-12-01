@@ -25,6 +25,7 @@ from contextvars import Context, copy_context
 import heapq
 import itertools
 import logging
+import math
 import threading
 import time
 from typing import Callable, Optional
@@ -68,7 +69,14 @@ class PeriodicScheduler:
         self._thread: Optional[threading.Thread] = None
 
     def schedule(self, fn: Callable[[], object], interval: float) -> ScheduledHandle:
-        handle = ScheduledHandle(self, fn, float(interval))
+        interval = float(interval)
+        if not math.isfinite(interval) or interval <= 0:
+            # A non-positive/non-finite interval would re-due immediately and spin one worker
+            # thread per tick (write/scan hot loop, rm-092); it is a config error, not a mode.
+            raise ValueError(
+                f"periodic scheduler interval must be a positive finite number of seconds, "
+                f"got {interval!r} for {getattr(fn, '__qualname__', fn)!r}")
+        handle = ScheduledHandle(self, fn, interval)
         with self._cond:
             self._requeue(handle)
             if self._thread is None or not self._thread.is_alive():

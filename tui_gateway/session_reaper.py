@@ -498,7 +498,25 @@ def _sweep_orphaned_session_rows() -> list[str]:
 # inside the staleness window. Removed at exit or at signal receipt; a crashed row is reclaimed at the next
 # refresher tick (``_reclaim_dead_backend_heartbeat_rows``) — "ages out eventually" was never true: maestro's
 # probe counts ANY 180s-stale row as an operational violation (A4, finding 34ce45cd2093).
-_HEARTBEAT_REFRESH_S = max(0.0, env_float("HERMES_GATEWAY_HEARTBEAT_REFRESH_S", 60.0))
+_HEARTBEAT_REFRESH_DEFAULT_S = 60.0
+# Non-finite (inf/nan/1e309) and sub-second knobs are errors, not modes: inf would wait
+# forever after one refresh (peers' reclaim then deletes this live owner's row), tiny
+# positives spin a write/scan hot loop. Unusable values fall back to the default like any
+# malformed input; <= 0 remains the deliberate "register once" opt-out (rm-092).
+_HEARTBEAT_REFRESH_MIN_S = 1.0
+
+
+def _parse_heartbeat_refresh_s(raw: float) -> float:
+    """Bound the parsed refresh knob as documented above."""
+    if raw != raw or raw == float("inf") or raw == float("-inf"):  # NaN / inf
+        return _HEARTBEAT_REFRESH_DEFAULT_S
+    if raw <= 0.0:
+        return 0.0
+    return max(_HEARTBEAT_REFRESH_MIN_S, float(raw))
+
+
+_HEARTBEAT_REFRESH_S = _parse_heartbeat_refresh_s(
+    env_float("HERMES_GATEWAY_HEARTBEAT_REFRESH_S", _HEARTBEAT_REFRESH_DEFAULT_S))
 # Same-host staleness backstop of the reclaim fence: a row whose pid is alive-and-owner-shaped but whose
 # heartbeat is stale past max(3 missed refreshes, this floor) is no longer liveness proof (wedged process /
 # dead refresher thread) and is reclaimed even though the pid lives. The floor keeps the backstop slower than
@@ -659,6 +677,16 @@ def _start_backend_heartbeat_refresher() -> None:
                 _reclaim_dead_backend_heartbeat_rows()
             except Exception:
                 logger.debug("backend heartbeat reclaim pass failed", exc_info=True)
+            if stop_event.is_set():
+                # A refresh that raced the signal-receipt clear (this iteration passed the
+                # loop-top check before stop was set) can resurrect this backend's row AFTER
+                # that clear deleted it — an exiting owner's row must not outlive the exit
+                # chain (the default disposition re-raises the signal, so atexit never runs).
+                # This thread is the only remaining refresher once stop is set, so one more
+                # clear here is terminal: no later refresh can land (rm-092).
+                with contextlib.suppress(Exception):
+                    _clear_own_backend_heartbeat()
+                break
             stop_event.wait(_HEARTBEAT_REFRESH_S)
 
     def _atexit_clear():
@@ -667,7 +695,15 @@ def _start_backend_heartbeat_refresher() -> None:
         _clear_own_backend_heartbeat()
 
     atexit.register(_atexit_clear)
-    threading.Thread(target=_loop, name="hermes-gateway-heartbeat", daemon=True).start()
+    # House pattern (HX012): the refresher keeps the spawner's profile scope — ContextVars
+    # do not cross a bare Thread, same as the session-lifecycle workers.
+    from agent.memory_provider import spawn_context_thread
+    spawn_context_thread(_loop, name="hermes-gateway-heartbeat").start()
+
+
+# Sub-second write patience for the exit-path own-row clear: leftover rows age out via the
+# reclaim fence, so a contended store must never hold a shutdown (rm-092).
+_EXIT_CLEAR_PATIENCE_S = 0.5
 
 
 def _clear_own_backend_heartbeat() -> None:
@@ -676,14 +712,17 @@ def _clear_own_backend_heartbeat() -> None:
     after SIGTERM — because the row must be gone before a supervisor's post-grace SIGKILL can
     cut the shutdown short: the observed A4 failure (34ce45cd2093) was a row going stale while
     its live gateway spent minutes in graceful shutdown, and atexit either lands far too late
-    or (SIGKILL) never. Suppressed throughout: a DB failure here must never block the flush and
-    handler chain that follow — a leftover row ages out via the reclaim fence at next boot."""
+    or (SIGKILL) never. The delete runs at sub-second patience — this is an exit path, and a
+    leftover row ages out via the reclaim fence, so blocking a contended store's shutdown
+    buys nothing (rm-092). Suppressed throughout: a DB failure here must never block the
+    flush and handler chain that follow."""
     stop_event = _heartbeat_refresher_stop
     if stop_event is not None:
         stop_event.set()
     with contextlib.suppress(Exception):
         if (db := _get_db()) is not None:
-            db.clear_backend_heartbeat(_backend_id_for_this_process())
+            db.clear_backend_heartbeat(
+                _backend_id_for_this_process(), patience_s=_EXIT_CLEAR_PATIENCE_S)
 
 
 def _schedule_startup_orphan_sweep() -> None:
