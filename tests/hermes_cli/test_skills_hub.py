@@ -5,7 +5,14 @@ import pytest
 from rich.console import Console
 
 from cli import ChatConsole
-from hermes_cli.skills_hub import do_check, do_install, do_list, do_update, handle_skills_slash
+from hermes_cli.skills_hub import (
+    do_check,
+    do_install,
+    do_list,
+    do_snapshot_import,
+    do_update,
+    handle_skills_slash,
+)
 
 
 class _DummyLockFile:
@@ -805,3 +812,62 @@ def test_built_in_restore_into_a_leftover_dir_never_writes_through_links_or_over
     (dest / "SKILL.md").write_text("---\nname: my-own-thing\ndescription: x\n---\nmine\n")
     assert ensure_bundled_skill("arxiv")["action"] == "not_restored"
     assert "my-own-thing" in (dest / "SKILL.md").read_text()
+
+
+# ---------------------------------------------------------------------------
+# Snapshot import: non-interactive surfaces must not block on input() (rm-093)
+# ---------------------------------------------------------------------------
+
+def _snapshot_file(tmp_path):
+    """Write a one-skill snapshot file and return its path (do_snapshot_export format)."""
+    import json
+
+    path = tmp_path / "snapshot.json"
+    path.write_text(
+        json.dumps({"skills": [{"name": "demo", "identifier": "demo-skill", "category": "x"}]}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _patched_install_capture():
+    """Patch do_install inside hermes_cli.skills_hub, capturing the skip_confirm it receives."""
+    captured = {}
+
+    def _fake_install(identifier, category="", force=False, console=None, skip_confirm=False, **_kwargs):
+        captured["skip_confirm"] = skip_confirm
+
+    return captured, patch("hermes_cli.skills_hub.do_install", _fake_install)
+
+
+def _quiet_console() -> Console:
+    return Console(file=StringIO(), force_terminal=False, color_system=None)
+
+
+def test_snapshot_import_threads_skip_confirm_to_install(hub_env, tmp_path):
+    snap = _snapshot_file(tmp_path)
+    captured, installer = _patched_install_capture()
+    with installer:
+        result = do_snapshot_import(str(snap), skip_confirm=True, console=_quiet_console())
+    assert captured.get("skip_confirm") is True
+    assert result is None
+
+
+def test_snapshot_import_default_keeps_interactive_confirmation(hub_env, tmp_path):
+    snap = _snapshot_file(tmp_path)
+    captured, installer = _patched_install_capture()
+    with installer:
+        do_snapshot_import(str(snap), console=_quiet_console())
+    assert captured.get("skip_confirm") is False
+
+
+def test_slash_snapshot_import_is_non_interactive(hub_env, tmp_path):
+    """`/skills snapshot import` runs on the slash surface where input() hangs (skills_hub
+    module rule): the install confirmation must be skipped, not prompted."""
+    snap = _snapshot_file(tmp_path)
+    captured, installer = _patched_install_capture()
+    with installer:
+        handle_skills_slash(f"snapshot import {snap}", _quiet_console())
+    assert captured.get("skip_confirm") is True, (
+        "slash-surface snapshot import must pass skip_confirm to do_install"
+    )

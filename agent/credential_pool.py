@@ -25,8 +25,10 @@ from agent.retry_utils import reset_delay_from_message
 from hermes_cli.auth_plugin_providers import plugin_refresh_hook
 from agent.credential_pool_plugin import apply_plugin_refresh_result, plugin_row_is_expiring, recover_failed_plugin_refresh
 from agent.credential_persistence import (
+    _codex_entry_tracks_singleton,
     fingerprint_secret_value,
     is_borrowed_credential_source,
+    label_from_token,
     sanitize_borrowed_credential_payload,
 )
 import hermes_cli.auth as auth_mod
@@ -37,7 +39,6 @@ from hermes_cli.auth import (
     SINGLE_USE_REFRESH_POOL_PROVIDERS,
     _auth_store_lock,
     _codex_access_token_is_expiring,
-    _decode_jwt_claims,
     _global_auth_file_path,
     _load_auth_store,
     _load_provider_state,
@@ -314,49 +315,6 @@ class PooledCredential:
             # (client_lifecycle._swap_credential), or a rotation silently leaves the proxy.
             return get_secret_str("HERMES_CODEX_BASE_URL", "").strip().rstrip("/") or self.base_url
         return self.base_url
-
-
-def label_from_token(token: str, fallback: str) -> str:
-    claims = _decode_jwt_claims(token)
-    for key in ("email", "preferred_username", "upn"):
-        value = claims.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return fallback
-
-
-def _codex_principal_identity(access_token: Any) -> Optional[tuple[str, str]]:
-    """``(chatgpt_account_id, sub)`` of a Codex access token, or None when either claim is missing.
-
-    Decoded without signature verification: this only decides whether two credentials Hermes
-    already holds belong to the same principal, never whether a token is valid. Both claims are
-    required because members of one ChatGPT workspace share ``chatgpt_account_id`` yet have their
-    own subjects and quotas.
-    """
-    claims = _decode_jwt_claims(access_token)
-    auth_claims = claims.get("https://api.openai.com/auth") if isinstance(claims, dict) else None
-    account_id = auth_claims.get("chatgpt_account_id") if isinstance(auth_claims, dict) else None
-    subject = claims.get("sub") if isinstance(claims, dict) else None
-    if not (isinstance(account_id, str) and account_id.strip() and isinstance(subject, str) and subject.strip()):
-        return None
-    return account_id.strip(), subject.strip()
-
-
-def _codex_entry_tracks_singleton(entry: PooledCredential, singleton_tokens: dict[str, Any]) -> bool:
-    """Whether a Codex pool entry may adopt the auth.json singleton's token pair.
-
-    ``device_code`` IS the singleton. ``manual:device_code`` is ambiguous: a legacy alias of the
-    singleton (same account, must follow its rotations) or an independent account added with
-    ``hermes auth add openai-codex`` (must never be overwritten — adopting turned two logins into
-    one account, both hitting the same usage limit). Same principal proves the alias; unknown
-    identity fails closed.
-    """
-    if entry.source == "device_code":
-        return True
-    if entry.source != SOURCE_MANUAL_DEVICE_CODE:
-        return False
-    entry_identity = _codex_principal_identity(entry.access_token)
-    return entry_identity is not None and entry_identity == _codex_principal_identity(singleton_tokens.get("access_token"))
 
 
 def _next_priority(entries: list[PooledCredential]) -> int:
@@ -2034,10 +1992,11 @@ class CredentialPool(CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin)
 
         *clear_expired* resets elapsed cooldowns to STATUS_OK and persists.
         *refresh* refreshes entries needing a token refresh (skipped on
-        failure) — except single-use-token providers (openai-codex,
-        xai-oauth), which are returned as *pending_refresh* so the caller
-        refreshes them outside the lock instead of stalling every pool
-        consumer during cross-process flock acquisition + OAuth network I/O.
+        failure) — except the single-use set (openai-codex, xai-oauth,
+        anthropic) and plugin-hook rows, which are returned as
+        *pending_refresh* so the caller refreshes them outside the lock
+        instead of stalling every pool consumer during cross-process flock
+        acquisition + OAuth network I/O.
         """
         now = time.time()
         cleared_any = False
@@ -2093,7 +2052,12 @@ class CredentialPool(CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin)
                     entry = self._adopt(entry, persist=False, **_MARK_OK)
                     cleared_any = True
             if refresh and self._entry_needs_refresh(entry):
-                if self.provider in _TOKENS_SINGLETON_PROVIDERS:
+                # Defer exactly the refreshes _refresh_entry serializes on the cross-process
+                # auth-store flock (the single-use set + plugin-hook rows — the inverse of
+                # _refresh_entry's fast-path condition): running one of those inline holds the
+                # in-process pool lock across the store hold + POST window and blocks every
+                # other select()/acquire_lease for it (rm-089 / CP-1).
+                if self._refresh_serializes_on_auth_store():
                     pending_refresh.append(entry)
                     continue
                 refreshed = self._refresh_entry(entry, force=False)
@@ -2382,9 +2346,37 @@ class CredentialPool(CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin)
 
     # ---- explicit refresh / admin ------------------------------------------
 
+    def _refresh_serializes_on_auth_store(self) -> bool:
+        """True when this provider's refresh takes the cross-process auth-store flock.
+
+        The single-use set plus plugin-hook rows — the inverse of
+        ``_refresh_entry``'s fast-path condition. Both the selection sweep
+        (rm-089) and the reactive ``try_refresh_*`` paths (rm-104) release the
+        in-process pool lock for exactly these rows.
+        """
+        return (
+            self.provider in _SINGLE_USE_REFRESH_PROVIDERS
+            or plugin_refresh_hook(self.provider) is not None
+        )
+
     def try_refresh_current(self) -> Optional[PooledCredential]:
         with self._lock:
-            return self._try_refresh_current_unlocked()
+            entry = self._current_unlocked()
+            if entry is None:
+                return None
+            if not self._refresh_serializes_on_auth_store():
+                return self._try_refresh_current_unlocked()
+        # Single-use/plugin-hook row: _refresh_entry serializes on the cross-process
+        # auth-store flock (sync -> POST -> write-back, 20s+) and merges back through
+        # the self-locking mutation primitives — run it OUTSIDE the in-process pool
+        # lock so a 401-recovery refresh cannot block every other select()/
+        # acquire_lease for the store-hold window (rm-104, the reactive sibling
+        # of rm-089's deferred sweep).
+        refreshed = self._refresh_entry(entry, force=True)
+        with self._lock:
+            if refreshed is not None:
+                self._current_id = refreshed.id
+            return refreshed
 
     def try_refresh_matching(
         self,
@@ -2408,7 +2400,15 @@ class CredentialPool(CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin)
             if entry is None:
                 return None
             self._current_id = entry.id
-            return self._try_refresh_current_unlocked()
+            if not self._refresh_serializes_on_auth_store():
+                return self._try_refresh_current_unlocked()
+        # Same release-and-reacquire as try_refresh_current (rm-104): the
+        # matched entry's single-use refresh must not hold the pool lock.
+        refreshed = self._refresh_entry(entry, force=True)
+        with self._lock:
+            if refreshed is not None:
+                self._current_id = refreshed.id
+            return refreshed
 
     def _try_refresh_current_unlocked(self) -> Optional[PooledCredential]:
         entry = self._current_unlocked()

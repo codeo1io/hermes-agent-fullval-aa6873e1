@@ -1471,9 +1471,12 @@ def do_snapshot_export(output_path: str, console: Optional[Console] = None) -> N
 
 
 def do_snapshot_import(input_path: str, force: bool = False,
-                       console: Optional[Console] = None) -> Optional[bool]:
+                       console: Optional[Console] = None, skip_confirm: bool = False) -> Optional[bool]:
     """Re-install skills from a snapshot file. Returns False when the file is unreadable or any
-    entry failed to install (e.g. refused by the scan gate), else None — as ``do_update`` does."""
+    entry failed to install (e.g. refused by the scan gate), else None — as ``do_update`` does.
+
+    ``skip_confirm`` mirrors ``do_install``'s non-interactive bypass: slash-surface callers pass
+    it because ``input()`` hangs inside prompt_toolkit (see the confirmation rule below)."""
     from tools.skills_hub import TapsManager
     c = console or _console
     inp = Path(input_path)
@@ -1506,7 +1509,8 @@ def do_snapshot_import(input_path: str, force: bool = False,
             c.print(f"[yellow]Skipping entry with no identifier: {entry.get('name', '?')}[/]")
             continue
         c.print(f"[bold]--- {entry.get('name', identifier)} ---[/]")
-        if do_install(identifier, category=entry.get("category", ""), force=force, console=c) is False:
+        if do_install(identifier, category=entry.get("category", ""), force=force, console=c,
+                      skip_confirm=skip_confirm) is False:
             failed.append(entry.get("name", identifier))
     if failed:
         c.print(f"[bold red]Snapshot import incomplete.[/] Not installed: {', '.join(failed)} "
@@ -1623,7 +1627,8 @@ def _slash_snapshot(args, c):
     if len(args) > 1 and args[0] == "export":
         do_snapshot_export(args[1], console=c)
     elif len(args) > 1 and args[0] == "import":
-        do_snapshot_import(args[1], force="--force" in args, console=c)
+        # Slash surface (prompt_toolkit): typing the command is implicit consent (rm-093).
+        do_snapshot_import(args[1], force="--force" in args, console=c, skip_confirm=True)
     else:
         c.print("[bold red]Usage:[/] /skills snapshot export <file> | /skills snapshot import <file>\n")
 

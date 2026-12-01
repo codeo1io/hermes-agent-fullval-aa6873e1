@@ -226,7 +226,7 @@ def _recover_codex_tokens_from_cli(
     Desktop/CLI login into another ChatGPT workspace must not replace it silently, and a concurrent
     explicit re-auth must not be overwritten, so the save is a compare-and-swap under the store lock.
     """
-    from agent.credential_pool import _codex_principal_identity
+    from agent.credential_persistence import _codex_principal_identity
     from agent.credential_sources import adopt_external_logins_enabled
     from hermes_cli.auth import _import_codex_cli_tokens, _provider_state_transaction, _save_codex_tokens
     if not adopt_external_logins_enabled():
