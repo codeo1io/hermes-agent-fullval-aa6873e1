@@ -20,6 +20,11 @@ from agent.i18n import DEFAULT_LANGUAGE, t
 from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
+
+# A claim that errored has not proven the session unowned: the turn is refused, not admitted
+# lease-less (fail closed, #94595 blocker 2). Same text as the TUI twin's refusal so the two
+# surfaces give one answer to one outage.
+_SESSION_OWNERSHIP_UNAVAILABLE = "Hermes could not safely reserve this session. Try again."
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -387,7 +392,11 @@ class GatewayBusySessionMixin:
             )
         except Exception as exc:
             logger.warning("Failed to claim active session slot: %s", exc)
-            return None, None
+            # Fail CLOSED: an errored claim has NOT proven the session unowned, and a turn
+            # admitted lease-less is the silent double-writer hole (#94595 blocker 2). The TUI
+            # twin (tui_gateway.session_lifecycle._claim_active_session_slot) answers the same
+            # outage the same way; run_inbound already renders a returned message as a refusal.
+            return None, _SESSION_OWNERSHIP_UNAVAILABLE
 
     @staticmethod
     def _agent_has_active_subagents(running_agent: Any) -> bool:

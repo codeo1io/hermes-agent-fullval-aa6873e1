@@ -243,7 +243,7 @@ def test_r7_scalar_over_locked_subtree_refused(plane):
     assert plane.patches() == []
 
 
-def test_bulk_save_strips_locked_keys_and_sends_the_rest(plane, capsys):
+def test_bulk_save_strips_locked_keys_and_sends_the_rest(plane, caplog):
     from hermes_cli.config import read_raw_config, save_config
     plane.upper = {"terminal": {"timeout": 180}, "model": {"default": "hermes-4"}}
     plane.upper_locks = [{"path": "terminal", "level": "tenant"}]
@@ -257,7 +257,9 @@ def test_bulk_save_strips_locked_keys_and_sends_the_rest(plane, capsys):
     assert len(patches) == 1
     assert patches[0]["body"]["set"] == {"display": {"personality": "pirate"}}
     assert "terminal.timeout" not in json.dumps(patches[0]["body"])
-    assert "locked by Remote Config were not saved: terminal" in capsys.readouterr().err
+    # rm-097: the note rides the notes channel — logged as a WARNING with no backend lock held
+    # (a log handler may read config), no longer printed straight to stderr.
+    assert "locked by Remote Config were not saved: terminal" in caplog.text
 
 
 def test_secret_literal_refused_client_side(plane, capsys):

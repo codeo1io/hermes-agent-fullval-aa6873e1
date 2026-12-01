@@ -341,3 +341,35 @@ def test_admission_registers_and_release_unregisters_the_holder(monkeypatch):
     admission.lease.release()
     with tfl._LIVE_TURN_LEASES_LOCK:
         assert holder not in tfl._LIVE_TURN_LEASES
+
+
+def test_orphaned_predicate_prunes_dead_registry_entries():
+    """rm-103 / F4: a collected lease's registry entry is pruned by the sweep predicate itself,
+    so a long-lived gateway's abandoned turns cannot grow ``_LIVE_TURN_LEASES`` without bound."""
+    import gc
+    import os
+
+    from agent import turn_facade_lease as tfl
+
+    holder = f"pid={os.getpid()}::relay-prune-dead"
+
+    class _StubLease:  # a plain class: weakref-able like DurableTurnLease
+        def __init__(self):
+            self.holder = holder
+            self._lock = threading.Lock()
+            self.stop = threading.Event()
+            self.turn_active = True
+
+    lease = _StubLease()
+    tfl.register_live_turn_lease(lease)
+    try:
+        assert tfl.turn_lease_holder_is_orphaned(holder) is False
+        del lease
+        gc.collect()
+        assert tfl.turn_lease_holder_is_orphaned(holder) is True
+        assert holder not in tfl._LIVE_TURN_LEASES, (
+            "the collected lease's dead registry entry was left behind (unbounded registry growth)"
+        )
+    finally:
+        with tfl._LIVE_TURN_LEASES_LOCK:
+            tfl._LIVE_TURN_LEASES.pop(holder, None)

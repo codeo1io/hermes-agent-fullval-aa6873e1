@@ -80,7 +80,7 @@ def _claim_lease_row(conn, table: str, key_col: str, key: str, holder: str, now:
     return owner is not None and owner["holder"] == holder, reclaimed_holder
 
 
-def _retire_stale_turn_lease_rows_on_conn(conn, now: float, extra_dead_holder=None) -> int:
+def _retire_stale_turn_lease_rows_on_conn(conn, now: float, extra_dead_holder=None, pre_judged=None) -> int:
     """Retire expired ``session_turn_leases`` rows nobody can renew, inside the caller's txn;
     returns rows removed. Shared by the lazy acquire path and the non-lazy maintenance sweep.
 
@@ -89,11 +89,16 @@ def _retire_stale_turn_lease_rows_on_conn(conn, now: float, extra_dead_holder=No
     unrefreshed and still revive, so past it nobody may. Holder-aware: within the grace, an
     expired row goes only when its holder is provably dead — kernel-proof local-pid death via
     ``_compression_lock_holder_process_is_dead`` (recycled pids read alive, foreign/unstamped
-    namespaces and unstructured holders defer to the backstop), or the caller's
+    namespaces and unstructured holders defer to the backstop), the caller's
     ``extra_dead_holder`` predicate when the client layer holds stronger in-process truth
-    (the same-process live-holder registry in ``agent/turn_facade_lease``). A holder killed
-    without releasing leaves an unrenewable row — refresh and release match on holder — that a
-    quiescent store otherwise keeps forever."""
+    (the same-process live-holder registry in ``agent/turn_facade_lease``), or a
+    ``pre_judged`` map of rows the caller ALREADY ran that predicate on outside the txn
+    (``{conversation_id: holder}`` — the maintenance sweep's shape: the predicate can block on
+    a live turn's lease lock, so the sweep judges it before opening the write txn and each
+    row is re-verified here against this txn's own view, keeping the deletion race-safe and
+    idempotent under write replay). A holder killed without releasing leaves an unrenewable
+    row — refresh and release match on holder — that a quiescent store otherwise keeps
+    forever."""
     from hermes_state import _compression_lock_holder_process_is_dead
     backstop = conn.execute(
         "DELETE FROM session_turn_leases WHERE expires_at < ?",
@@ -104,7 +109,8 @@ def _retire_stale_turn_lease_rows_on_conn(conn, now: float, extra_dead_holder=No
             "WHERE expires_at < ? AND expires_at >= ?",
             (now, now - _TURN_LEASE_SWEEP_GRACE_S))
         if _compression_lock_holder_process_is_dead(row["holder"])
-        or (extra_dead_holder is not None and extra_dead_holder(row["holder"]))]
+        or (extra_dead_holder is not None and extra_dead_holder(row["holder"]))
+        or (pre_judged is not None and pre_judged.get(row["conversation_id"]) == row["holder"])]
     for conversation_id in doomed:
         conn.execute(
             "DELETE FROM session_turn_leases WHERE conversation_id = ?", (conversation_id,))
@@ -881,18 +887,39 @@ class SessionCompressionMixin:
         """Maintenance sweep of expired turn leases (one write txn): rows past the sweep grace
         (any holder) plus, within it, rows whose holder is provably dead — the kernel pid proof
         or the caller's ``extra_dead_holder`` predicate (same-process registry truth from the
-        lease client) — see ``_retire_stale_turn_lease_rows_on_conn``. The non-lazy entry point:
+        lease client) — see ``_retire_stale_turn_lease_rows_on_conn``. The predicate is judged
+        OUTSIDE the write txn (it can block on a live turn's lease lock while an interrupt
+        waits on this store's write lock, and judging it under ``BEGIN IMMEDIATE`` starved every
+        other writer for its duration, rm-103); the pre-judged rows are re-verified inside the
+        txn. The non-lazy entry point:
         the gateway's per-profile state.db maintenance (60s tick and startup) and CLI startup
         call it, so a quiescent store retires dead-holder residue too; acquisitions sweep lazily
         as well. Returns rows removed."""
+        pre_judged = (self._prejudge_dead_turn_lease_holders(extra_dead_holder)
+                      if extra_dead_holder is not None else None)
+
         def _do(conn):
             # Retry-safe shape (``_do`` re-runs on write replay): ``now`` is derived per
-            # attempt and the doomed list is local to it.
-            return _retire_stale_turn_lease_rows_on_conn(conn, time.time(), extra_dead_holder)
+            # attempt; the pre-judged map was computed once, outside the txn, and every row is
+            # re-verified against this txn's own view before deletion.
+            return _retire_stale_turn_lease_rows_on_conn(conn, time.time(), None, pre_judged)
         removed = self._execute_write(_do, patience_s=patience_s)
         if removed:
             logger.debug("Turn-lease sweep retired %d expired row(s)", removed)
         return removed
+
+    def _prejudge_dead_turn_lease_holders(self, extra_dead_holder) -> dict[str, str]:
+        """Rows whose holder the caller's ``extra_dead_holder`` predicate already judged dead,
+        read WITHOUT the write lock: ``{conversation_id: holder}``. The predicate may block on
+        live lease locks (an interrupted turn holds one while waiting on this store's write
+        lock); judging it inside the sweep's write txn starved every other writer (rm-103)."""
+        now = time.time()
+        rows = self._read_all(
+            "SELECT conversation_id, holder FROM session_turn_leases "
+            "WHERE expires_at < ? AND expires_at >= ?",
+            (now, now - _TURN_LEASE_SWEEP_GRACE_S))
+        return {row["conversation_id"]: row["holder"] for row in rows
+                if extra_dead_holder(row["holder"])}
 
     def get_compression_lock_holder(self, session_id: str) -> Optional[str]:
         """Current (non-expired) holder for ``session_id``, or None. Diagnostic only."""

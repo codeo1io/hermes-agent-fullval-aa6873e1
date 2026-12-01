@@ -176,3 +176,59 @@ def test_the_formatter_never_reads_config(tmp_path, monkeypatch):
         reset_hermes_home_override(token)
     assert secret not in out and secret in out_after
     assert reads == []
+
+
+def test_patch_http_roundtrip_does_not_hold_the_profile_state_lock(plane, monkeypatch):
+    """rm-097 / N1: the write's PATCH HTTP round-trip (and the 409-path re-read) run OUTSIDE
+    ``st.lock``, mirroring the documented GET shape. While a write is in flight, a config
+    reader must never wait behind its network round-trip (up to ``_HTTP_TIMEOUT_S``) for the
+    profile state lock."""
+    import threading
+    from types import SimpleNamespace
+
+    backend = remote_pkg.get_remote_backend()
+    home = plane.home
+    real_request = backend_mod.client.request
+    probe: dict = {}
+    patch_calls = {"n": 0}
+
+    def _lock_is_free(st) -> bool:
+        # ``st.lock`` is an RLock: a same-thread probe re-enters the caller's own hold, so a
+        # fresh thread is the honest reader the fix must unblock.
+        result: dict = {}
+
+        def _try():
+            got = st.lock.acquire(timeout=0.4)
+            if got:
+                st.lock.release()
+            result["free"] = got
+
+        t = threading.Thread(target=_try, daemon=True)
+        t.start()
+        t.join(1.5)
+        return result.get("free") is True
+
+    def request(method, *args, **kwargs):
+        st = backend._state(home)
+        if method == "PATCH":
+            patch_calls["n"] += 1
+            if patch_calls["n"] == 1:
+                probe["patch"] = _lock_is_free(st)
+                return SimpleNamespace(status=409, body=None, etag=None)
+            probe["patch-retry"] = _lock_is_free(st)
+        elif method == "GET":
+            probe.setdefault("get", _lock_is_free(st))
+        return real_request(method, *args, **kwargs)
+
+    plane.upper = {"display": {"skin": "ares"}}
+    assert backend.read_user_doc(home)["display"]["skin"] == "ares"
+    monkeypatch.setattr(backend_mod.client, "request", request)
+
+    changes = SimpleNamespace(document=None, set={"display.skin": "ares"}, unset=[])
+    notes: list[str] = []
+    token = backend_mod.client.plane_token(home)
+    backend._send_changes(backend._state(home), changes, token, notes)
+
+    assert probe.get("patch") is True, "the PATCH HTTP call held st.lock across its round-trip"
+    assert probe.get("get") is True, "the 409-path re-read held st.lock across its round-trip"
+    assert probe.get("patch-retry") is True, "the retried PATCH held st.lock across its round-trip"

@@ -147,6 +147,14 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
 _exit_flush_prev_handlers: dict[int, Any] = {}
 _exit_flush_handlers_installed = False
 
+# Hard cap on joining the receipt-time heartbeat-row delete before the exit flush proceeds.
+# Normally the delete lands in milliseconds (the join returns immediately, making the receipt
+# PROVABLY ordered before the flush and the chain); blocked on state.db's plain write lock
+# past this cap, the handler stops waiting instead of handing the write-lock latency to a
+# supervisor's ~10s stop grace. Kept strictly below _EXIT_FLUSH_BUDGET_S (default 5s) so the
+# handler's total latency stays bounded by the flush budget alone (rm-096/F2/NEW-1).
+_HEARTBEAT_CLEAR_JOIN_S = 1.0
+
 
 def _handle_exit_flush_signal(signum, frame) -> None:
     """Flush in-memory sessions, then hand off to the prior handler (uvicorn's graceful shutdown, a supervisor's
@@ -157,28 +165,57 @@ def _handle_exit_flush_signal(signum, frame) -> None:
         # An inherited ignore (`cmd &` from a non-interactive shell) ends nothing: stopping turns here
         # would raise the one-way exit fence in a process that keeps running and refuses every command.
         return
-    # Own heartbeat row first, at RECEIPT: gone before the bounded flush, the prior handler, and
-    # any supervisor SIGKILL that cuts the graceful shutdown short — not at exit. Maestro counts a
-    # 180s-stale row as an operational violation (A4, finding 34ce45cd2093); the observed stale row
-    # was a live pid in slow shutdown, so only signal-time reclamation closes that window. The
-    # helper is fully suppressed: a failed clear must never block the flush/chain below.
-    _clear_own_backend_heartbeat()
-    with contextlib.suppress(Exception):
-        _flush_sessions_before_exit()
-    # The group signal that stopped us never reaches a command in its own session: reap it now,
-    # before a supervisor's SIGKILL can cut the graceful shutdown (and its atexit) short.
-    with contextlib.suppress(Exception):
-        _stop_turns_before_exit()
-    if callable(prev):
-        prev(signum, frame)
-    else:
-        # Default disposition: restore it and re-raise so the process dies with the correct signal (exit status
-        # visible to supervisors).
-        try:
-            _signal.signal(signum, _signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
-        except Exception:
-            raise SystemExit(128 + int(signum)) from None
+    if _exit_flush_in_progress.is_set():
+        # A second signal while an exit pass is mid-flight (its flush worker still joined) must
+        # not spawn a duplicate flush over the same sessions: the first pass completes the
+        # bounded flush and chains to the prior handler itself.
+        return
+    _exit_flush_in_progress.set()
+    try:
+        # Own heartbeat row first, at RECEIPT: gone before the bounded flush, the prior handler, and
+        # any supervisor SIGKILL that cuts the graceful shutdown short — not at exit. Maestro counts a
+        # 180s-stale row as an operational violation (A4, finding 34ce45cd2093); the observed stale row
+        # was a live pid in slow shutdown, so only signal-time reclamation closes that window. The
+        # refresher stops NOW; the row DELETE runs on its own daemon thread — it may block on
+        # state.db's plain write lock for its whole patience (20s), and running it on the signal thread
+        # delayed the bounded flush and the handler chain behind that write (a supervisor's ~10s grace
+        # SIGKILLs first; rm-096/F2). The receipt thread is joined for at most _HEARTBEAT_CLEAR_JOIN_S
+        # so the receipt is provably ordered ahead of the flush when the delete lands normally;
+        # blocked past the cap, the leftover row ages out via the reclaim fence at the next boot,
+        # warned — never silent. The receipt thread is still milliseconds ahead of any post-grace
+        # SIGKILL. Both halves are fully suppressed: a failed clear must never block the flush/chain
+        # below.
+        _stop_own_backend_heartbeat_refresher()
+        clear_thread = threading.Thread(
+            target=_delete_own_backend_heartbeat_row, daemon=True, name="hermes-heartbeat-clear")
+        clear_thread.start()
+        clear_thread.join(_HEARTBEAT_CLEAR_JOIN_S)
+        if clear_thread.is_alive():
+            logger.warning(
+                "heartbeat receipt delete still blocked after %.1fs; proceeding to the exit flush "
+                "(the row ages out via the reclaim fence at the next boot)",
+                _HEARTBEAT_CLEAR_JOIN_S)
+        with contextlib.suppress(Exception):
+            _flush_sessions_before_exit()
+        # The group signal that stopped us never reaches a command in its own session: reap it now,
+        # before a supervisor's SIGKILL can cut the graceful shutdown (and its atexit) short.
+        with contextlib.suppress(Exception):
+            _stop_turns_before_exit()
+        if callable(prev):
+            prev(signum, frame)
+        else:
+            # Default disposition: restore it and re-raise so the process dies with the correct signal (exit status
+            # visible to supervisors).
+            try:
+                _signal.signal(signum, _signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+            except Exception:
+                raise SystemExit(128 + int(signum)) from None
+    finally:
+        # The one-way gate exists to dedupe a signal arriving DURING this pass; leaving it up
+        # after the pass ends poisoned the process lifetime — the next exit signal (or any later
+        # direct call) silently skipped its own flush (rm-096/NEW-2).
+        _exit_flush_in_progress.clear()
 
 
 def install_exit_flush_signal_handlers() -> bool:
@@ -509,6 +546,15 @@ _heartbeat_refresher_started = False
 _heartbeat_refresher_stop: threading.Event | None = None
 _heartbeat_refresher_lock = threading.Lock()
 _BACKEND_NONCE = secrets.token_hex(4)
+# Generation fence for the own-row clear (rm-096 / D6): once the exit path has stopped the
+# refresher, no straggler tick (one that passed the stop-event check before the signal) may
+# re-register the row. ``_own_row_lock`` serializes the refresher's check-and-write against
+# the delete, so a write in flight lands BEFORE the delete and can never land after it.
+_own_row_cleared = False
+_own_row_lock = threading.Lock()
+# One exit pass at a time (rm-096 / D5): a signal arriving while an exit pass is mid-flight
+# (its flush worker still joined) is a no-op, not a second flush over the same sessions.
+_exit_flush_in_progress = threading.Event()
 
 
 def _reaper_hostname() -> str:
@@ -530,16 +576,21 @@ def _gateway_started_at() -> float:
 
 
 def _refresh_backend_heartbeat() -> None:
-    """Refresh this backend's heartbeat row. No-op when DB unavailable."""
+    """Refresh this backend's heartbeat row. No-op when DB unavailable, and once the exit path
+    has raised the own-row generation fence (``_own_row_cleared``): a straggler tick must not
+    resurrect a row the signal path already cleared."""
     db = _get_db()
     if db is None:
         return
-    try:
-        db.register_backend_heartbeat(
-            backend_id=_backend_id_for_this_process(), pid=os.getpid(), started_at=_gateway_started_at(),
-            profile=_current_profile_name(), host=_reaper_hostname())
-    except Exception:
-        logger.debug("backend heartbeat refresh failed", exc_info=True)
+    with _own_row_lock:
+        if _own_row_cleared:
+            return
+        try:
+            db.register_backend_heartbeat(
+                backend_id=_backend_id_for_this_process(), pid=os.getpid(), started_at=_gateway_started_at(),
+                profile=_current_profile_name(), host=_reaper_hostname())
+        except Exception:
+            logger.debug("backend heartbeat refresh failed", exc_info=True)
 
 
 def _heartbeat_owner_is_gone(row: dict, *, now: float, stale_s: float) -> bool:
@@ -552,7 +603,10 @@ def _heartbeat_owner_is_gone(row: dict, *, now: float, stale_s: float) -> bool:
       OS recycled its pid. DIRECTIONAL ONLY (``create_time > started_at + 2.0``): ``started_at``
       is a wiring-time proxy (≥ the true birth, see ``_gateway_started_at``), so the same process
       always satisfies ``create_time <= started_at`` and an equality comparison would
-      false-positive on every live owner;
+      false-positive on every live owner. The probe is ``_process_create_time_epoch`` — the
+      birth in the SAME (wall-clock) domain as ``started_at`` on every platform: macOS's kinfo
+      start is unadjusted epoch, not since-boot (the ``boot_time() +`` reconstruction
+      double-counted the epoch — rm-104/F-A), and Linux/Windows births are epoch natively;
     * otherwise the row is reclaimable only through the ``stale_s`` backstop: alive-and-
       owner-shaped and create-time-unprobeable (no psutil) both mean "cannot prove the owner
       gone" — never delete a possibly-owned fresh row (R4).
@@ -561,8 +615,8 @@ def _heartbeat_owner_is_gone(row: dict, *, now: float, stale_s: float) -> bool:
     from gateway.status import _pid_exists
     if not _pid_exists(pid):
         return True
-    from hermes_cli.process_identity import _process_create_time
-    create_time = _process_create_time(pid)
+    from hermes_cli.process_identity import _process_create_time_epoch
+    create_time = _process_create_time_epoch(pid)
     if create_time is not None and create_time > float(row["started_at"]) + 2.0:
         return True
     return (now - float(row["last_heartbeat"])) > stale_s
@@ -670,20 +724,43 @@ def _start_backend_heartbeat_refresher() -> None:
     threading.Thread(target=_loop, name="hermes-gateway-heartbeat", daemon=True).start()
 
 
-def _clear_own_backend_heartbeat() -> None:
-    """Stop the heartbeat refresher and delete this backend's row, best-effort. Shared by the
-    exit-flush signal path and ``atexit``. The signal path runs it at RECEIPT — milliseconds
-    after SIGTERM — because the row must be gone before a supervisor's post-grace SIGKILL can
-    cut the shutdown short: the observed A4 failure (34ce45cd2093) was a row going stale while
-    its live gateway spent minutes in graceful shutdown, and atexit either lands far too late
-    or (SIGKILL) never. Suppressed throughout: a DB failure here must never block the flush and
-    handler chain that follow — a leftover row ages out via the reclaim fence at next boot."""
+def _stop_own_backend_heartbeat_refresher() -> None:
+    """Receipt-time half of the own-row clear: stop the refresher thread and raise the
+    generation fence (``_own_row_cleared``) so no straggler tick re-registers the row while
+    the delete is still in flight. Deliberately lock-free — it runs on the signal thread and
+    must never queue behind an in-flight register write. Idempotent."""
+    global _own_row_cleared
     stop_event = _heartbeat_refresher_stop
     if stop_event is not None:
         stop_event.set()
-    with contextlib.suppress(Exception):
+    _own_row_cleared = True
+
+
+def _delete_own_backend_heartbeat_row() -> None:
+    """Delete this backend's heartbeat row, best-effort, behind the generation fence.
+    ``_own_row_lock`` serializes this against the refresher's check-and-write, so a register
+    in flight lands BEFORE the delete (never after it: the resurrect window, rm-096/D6) — the
+    same mutual exclusion closes the flag-check/write race. Suppressed throughout: a DB
+    failure here must never block the flush and handler chain that follow — a leftover row
+    ages out via the reclaim fence at next boot."""
+    _stop_own_backend_heartbeat_refresher()
+    with _own_row_lock, contextlib.suppress(Exception):
         if (db := _get_db()) is not None:
             db.clear_backend_heartbeat(_backend_id_for_this_process())
+
+
+def _clear_own_backend_heartbeat() -> None:
+    """Stop the heartbeat refresher and delete this backend's row, best-effort. The combined
+    form shared by ``atexit`` and tests; the signal path calls the halves separately (the stop
+    at receipt on the signal thread, the delete on its own receipt thread). The signal path
+    runs it at RECEIPT — milliseconds after SIGTERM — because the row must be gone before a
+    supervisor's post-grace SIGKILL can cut the shutdown short: the observed A4 failure
+    (34ce45cd2093) was a row going stale while its live gateway spent minutes in graceful
+    shutdown, and atexit either lands far too late or (SIGKILL) never. Suppressed throughout:
+    a DB failure here must never block the flush and handler chain that follow — a leftover
+    row ages out via the reclaim fence at next boot."""
+    _stop_own_backend_heartbeat_refresher()
+    _delete_own_backend_heartbeat_row()
 
 
 def _schedule_startup_orphan_sweep() -> None:

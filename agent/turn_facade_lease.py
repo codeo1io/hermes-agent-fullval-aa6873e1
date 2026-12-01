@@ -15,7 +15,7 @@ import time
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from hermes_state_pidns import holder_namespace_token
 
@@ -44,7 +44,7 @@ _REFRESH_EXPIRY_MARGIN_S = 2.0
 # same-process expired row is retired within one tick instead of the backstop. Weakrefs keep the
 # registry from pinning leases whose turn loop died without unwinding: a collected lease is an
 # orphan by the next check. Cross-process holders keep the pid-liveness/backstop rules.
-_LIVE_TURN_LEASES: Dict[str, "weakref.ReferenceType"] = {}
+_LIVE_TURN_LEASES: dict[str, "weakref.ReferenceType"] = {}
 _LIVE_TURN_LEASES_LOCK = threading.Lock()
 _HOLDER_PID_RE = re.compile(r"^pid=(\d+)")
 
@@ -75,7 +75,11 @@ def turn_lease_holder_is_orphaned(holder: str) -> bool:
         return False
     with _LIVE_TURN_LEASES_LOCK:
         ref = _LIVE_TURN_LEASES.get(holder)
-    lease = ref() if ref is not None else None
+        lease = ref() if ref is not None else None
+        if lease is None and ref is not None:
+            # A collected lease can never come back: prune the dead entry so a long-lived
+            # gateway's abandoned turns cannot grow the registry without bound (rm-103).
+            del _LIVE_TURN_LEASES[holder]
     if lease is None:
         return True  # unregistered or collected: nothing can renew this row
     with lease._lock:

@@ -581,7 +581,7 @@ class RemoteBackend:
                         continue  # a poll installed a newer doc since: complete that one first
                     seen = st.installed
                     if intent is None:
-                        intent = self._intent(st, changes)
+                        intent = self._intent(st, changes, notes)
                     built = self._patch_body(st, *intent)
                     if built is None:
                         return
@@ -592,22 +592,31 @@ class RemoteBackend:
                 with st.lock:
                     if st.installed != seen:
                         continue  # a poll landed meanwhile: prepare again against it
-                    try:
-                        resp = client.request("PATCH", st.home, st.profile, body=body, token=token)
-                    except (PlaneCredentialError, client.TransportError) as exc:
-                        raise ConfigWriteError(f"Remote Config write failed: {exc}", code="config_plane_unreachable") from exc
+                # PATCH (and the 409 re-read below) run OUTSIDE st.lock, mirroring the GET
+                # shape: the HTTP round-trip is bounded by ``_HTTP_TIMEOUT_S``, and holding the
+                # profile state lock across it blocked every concurrent config reader on this
+                # profile (rm-097). ``st.installed`` is re-checked under the lock below before
+                # the response is installed, so a poll landing mid-round-trip re-prepares
+                # instead of being clobbered.
+                try:
+                    resp = client.request("PATCH", st.home, st.profile, body=body, token=token)
+                except (PlaneCredentialError, client.TransportError) as exc:
+                    raise ConfigWriteError(f"Remote Config write failed: {exc}", code="config_plane_unreachable") from exc
+                if resp.status == 409 and attempt == 1:
+                    try:  # contract §15.3: re-read, re-diff, retry once
+                        self._fetch_into(st, conditional=False, token=token, notes=notes)
+                    except _FetchFailed as exc:
+                        raise ConfigWriteError(f"Remote Config write conflict and re-read failed: {exc}",
+                                               code="config_version_conflict") from exc
+                    break
+                with st.lock:
+                    if st.installed != seen:
+                        continue  # a poll landed while the PATCH was in flight: prepare again
                     if resp.status == 200 and _effective_ok(resp.body):
                         notes.extend(self._install(st, resp.body, resp.etag))
                         _remember_read(st)  # the caller now holds what it wrote
                         notes.extend(self._inherited_notes(st, unsets))
                         return
-                    if resp.status == 409 and attempt == 1:
-                        try:  # contract §15.3: re-read, re-diff, retry once
-                            self._fetch_into(st, conditional=False, token=token, notes=notes)
-                        except _FetchFailed as exc:
-                            raise ConfigWriteError(f"Remote Config write conflict and re-read failed: {exc}",
-                                                   code="config_version_conflict") from exc
-                        break
                     raise self._write_error(resp)
             else:
                 raise ConfigWriteError("Remote Config write not sent: the profile's config kept changing "
@@ -618,7 +627,7 @@ class RemoteBackend:
         base.pop("_config_version", None)
         return base
 
-    def _intent(self, st: _ProfileState, changes: Changes
+    def _intent(self, st: _ProfileState, changes: Changes, notes: Optional[list[str]] = None
                 ) -> tuple[dict[KeyPath, Any], list[KeyPath], frozenset]:
         """The key-level edit ``changes`` makes to the last read doc (§15.2 steps 1-5).
 
@@ -659,8 +668,12 @@ class RemoteBackend:
                         raise ConfigLockedError(encode(path), level,
                                                 f"{encode(path)} is locked by the {level} level of Remote Config")
             if dropped:
-                print(f"Note: {len(dropped)} setting(s) locked by Remote Config were not saved: "
-                      f"{', '.join(sorted(encode(p) for p in dropped))}", file=sys.stderr)
+                note = (f"Note: {len(dropped)} setting(s) locked by Remote Config were not saved: "
+                        f"{', '.join(sorted(encode(p) for p in dropped))}")
+                if notes is None:  # a caller without a notes channel: say it now (still outside st.lock)
+                    print(note, file=sys.stderr)
+                else:  # routed: printed by _log_notes with NO backend lock held (rm-097)
+                    notes.append(note)
         # Leaf-level: a key added under a section the doc lacked stays a key-level edit, so a
         # retry after 409 keeps the siblings another writer put in that section meanwhile.
         sets, unsets = intent_diff(base, new)

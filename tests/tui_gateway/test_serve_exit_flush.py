@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 import time
 
 import pytest
@@ -62,6 +63,11 @@ def _restore_signal_state(prev_handlers):
         signal.signal(signum, handler)
     server._exit_flush_prev_handlers.clear()
     server._exit_flush_handlers_installed = False
+    # Fence reset between tests (rm-096/NEW-2, F-B): a pass that raised mid-handler must not
+    # leave the one-way gate (or the generation fence) set for every later test in this process —
+    # the handler clears its own gate now, this is the backstop for the exception paths.
+    server._exit_flush_in_progress.clear()
+    server._own_row_cleared = False
 
 @pytest.mark.platforms("posix")
 def test_sigterm_flushes_populated_session_into_state_db(
@@ -420,3 +426,69 @@ def test_heartbeat_clear_failure_does_not_block_flush_or_chain(monkeypatch):
 
     assert flushed["n"] == 1
     assert chain["called"] is True
+
+
+@pytest.mark.platforms("posix")
+def test_second_signal_during_flush_is_a_noop(registered_session, monkeypatch):
+    """rm-096 / D5: a second SIGTERM arriving while the exit-flush worker is still running must
+    be a no-op, not a duplicate flush pass over the same in-memory sessions."""
+    flushes: list[str] = []
+
+    class _SlowFlushAgent(_FlushAgent):
+        def _persist_session(self, messages, conversation_history=None):
+            flushes.append("flush")
+            time.sleep(0.8)  # health: allow HX013 -- the hung persist IS the behaviour under test
+
+    registered_session("sess-double-sigterm", _SlowFlushAgent())
+    monkeypatch.setattr(server, "_clear_own_backend_heartbeat", lambda: None)
+    monkeypatch.setattr(server, "_stop_own_backend_heartbeat_refresher", lambda: None, raising=False)
+    monkeypatch.setattr(server, "_delete_own_backend_heartbeat_row", lambda: None, raising=False)
+    monkeypatch.setattr(server, "_stop_turns_before_exit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server, "_exit_flush_in_progress", threading.Event(), raising=False)
+
+    prev = {signal.SIGTERM: signal.getsignal(signal.SIGTERM)}
+    try:
+        server._exit_flush_prev_handlers[signal.SIGTERM] = lambda signum, frame: None
+        first = threading.Thread(
+            target=lambda: server._handle_exit_flush_signal(signal.SIGTERM, None), daemon=True)
+        first.start()
+        time.sleep(0.15)  # health: allow HX013 -- parking inside the first handler's flush-worker join IS the re-entrance window under test
+        server._handle_exit_flush_signal(signal.SIGTERM, None)  # the second, re-entrant signal
+        first.join(5.0)
+        assert not first.is_alive()
+    finally:
+        _restore_signal_state(prev)
+
+    assert flushes == ["flush"], f"a second signal spawned a duplicate exit flush: {flushes}"
+
+
+@pytest.mark.platforms("posix")
+def test_signal_handler_returns_quickly_when_the_heartbeat_delete_blocks(monkeypatch):
+    """rm-096 / F2: the receipt-time heartbeat-row DELETE may block on state.db's plain write
+    lock (default 20s patience). It must not run ON the signal thread — a SIGTERM under Docker's
+    ~10s grace would SIGKILL the process before the bounded flush (5s budget) or the handler
+    chain ever start. The delete runs on its own receipt thread; the handler's own latency stays
+    bounded by the flush budget alone."""
+    import time as _time
+
+    class _BlockingDb:
+        def clear_backend_heartbeat(self, backend_id, **kwargs):
+            _time.sleep(3.0)  # health: allow HX013 -- a DELETE blocked on the write lock IS the behaviour under test
+
+    monkeypatch.setattr(server, "_get_db", lambda: _BlockingDb())
+    monkeypatch.setattr(server, "_stop_turns_before_exit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server, "_exit_flush_in_progress", threading.Event(), raising=False)
+
+    prev = {signal.SIGTERM: signal.getsignal(signal.SIGTERM)}
+    try:
+        server._exit_flush_prev_handlers[signal.SIGTERM] = lambda signum, frame: None
+        start = _time.monotonic()
+        server._handle_exit_flush_signal(signal.SIGTERM, None)
+        elapsed = _time.monotonic() - start
+    finally:
+        _restore_signal_state(prev)
+
+    assert elapsed < 1.5, (
+        f"the signal handler spent {elapsed:.1f}s on the heartbeat DELETE itself; "
+        "a blocked DELETE must not delay the bounded flush and handler chain"
+    )
